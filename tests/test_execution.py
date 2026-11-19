@@ -152,13 +152,32 @@ class ResourceTests(unittest.TestCase):
         finally:
             for ticket in tickets:
                 ticket.release()
-        with patch.object(scheduling, "acquire_worker_slot", side_effect=OSError("generated")):
+        with patch.object(resources.task_slots, "acquire", side_effect=OSError("generated")):
             with self.assertRaises(OSError):
                 resources.try_acquire(["download"])
         self.assertEqual(resources.active, 0)
         self.assertEqual(resources.memory.tickets, 0)
         lock = FileLock(self.cfg.runtime_dir/"download-slots/slot-0.lock").acquire()
         lock.release()
+
+    def test_download_slots_skip_local_owners_and_retry_external_owners(self):
+        resources = self.resource({"download": FixtureEngine(Group())})
+        external = FileLock(self.cfg.runtime_dir / "download-slots/slot-0.lock").acquire()
+        self.addCleanup(external.release)
+        tickets = [resources.try_acquire(["download"]) for _ in range(9)]
+        for ticket in tickets:
+            self.addCleanup(ticket.release)
+        original = FileLock.acquire
+        with patch.object(FileLock, "acquire", autospec=True, side_effect=original) as attempts:
+            self.assertIsNone(resources.try_acquire(["download"]))
+            self.assertEqual([c.args[0].path for c in attempts.call_args_list], [external.path])
+            external.release()
+            last = resources.try_acquire(["download"])
+            self.assertIsNotNone(last)
+            self.addCleanup(last.release)
+            self.assertEqual(attempts.call_count, 3)
+            self.assertIsNone(resources.try_acquire(["download"]))
+            self.assertEqual(attempts.call_count, 3)
 
     def test_each_AI_type_has_two_independent_overlapping_contexts_and_nondefault_profiles(self):
         for cap in ("faceswap", "cutout", "enhance"):

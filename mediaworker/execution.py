@@ -9,7 +9,7 @@ import threading
 import time
 
 from .config import MAX_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY
-from .single_instance import FileLock, WorkerAlreadyRunning
+from .single_instance import SlotPool
 from .memory import MemoryEstimate, MemoryLedger, headroom as memory_headroom
 
 log = logging.getLogger(__name__)
@@ -84,12 +84,12 @@ class Admission:
             if isinstance(self.engine, EngineLease):
                 self.engine.release()
             try:
-                self.slot.release()
+                self.owner.task_slots.release(self.slot)
             finally:
                 self.slot = None
                 try:
                     if self.download is not None:
-                        self.download.release()
+                        self.owner.download_slots.release(self.download)
                 finally:
                     self.download = None
                     self.owner.active -= 1
@@ -102,6 +102,8 @@ class ExecutionResources:
         self.limit = min(MAX_CONCURRENCY, max(1, cfg.concurrency))
         self.context_limit = min(self.limit, max(1, cfg.ai_contexts))
         self.download_limit = min(self.limit, MAX_DOWNLOAD_CONCURRENCY, cfg.download_concurrency)
+        self.task_slots = SlotPool(cfg.runtime_dir / "slots", MAX_CONCURRENCY)
+        self.download_slots = SlotPool(cfg.runtime_dir / "download-slots", self.download_limit)
         self.engines = dict(engines)
         self.pools = {cap: [Context(engine, primary=True, cost=self._cost(engine))]
                       for cap, engine in engines.items() if cap != "download"}
@@ -301,7 +303,6 @@ class ExecutionResources:
 
     def try_acquire(self, capabilities):
         """Never wait in a task thread or claim without a ready context."""
-        from .scheduling import acquire_worker_slot
         now = time.monotonic()
         with self.lock:
             if self.closed:
@@ -341,15 +342,10 @@ class ExecutionResources:
                         self.states[cap] = "waiting_for_memory"
                         continue
                     if cap == "download":
-                        for index in range(self.download_limit):
-                            try:
-                                download = FileLock(self.cfg.runtime_dir / "download-slots" / f"slot-{index}.lock").acquire()
-                                break
-                            except WorkerAlreadyRunning:
-                                pass
+                        download = self.download_slots.acquire()
                         if download is None:
                             continue
-                    slot = acquire_worker_slot(self.cfg.runtime_dir)
+                    slot = self.task_slots.acquire()
                     if slot is None:
                         return None
                     context.busy = True
@@ -364,11 +360,11 @@ class ExecutionResources:
                 finally:
                     try:
                         if slot is not None:
-                            slot.release()
+                            self.task_slots.release(slot)
                     finally:
                         try:
                             if download is not None:
-                                download.release()
+                                self.download_slots.release(download)
                         finally:
                             if workspace:
                                 context.busy = context.claimed = False

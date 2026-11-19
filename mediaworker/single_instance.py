@@ -10,6 +10,28 @@ class WorkerAlreadyRunning(RuntimeError):
     """Raised when another process owns this node's local lock."""
 
 
+class SlotPool:
+    """Track slots not held by this scheduler. Call under its admission lock."""
+    def __init__(self, directory: Path, limit: int):
+        self._candidates = dict.fromkeys(directory / f"slot-{i}.lock" for i in range(limit))
+
+    def acquire(self) -> FileLock | None:
+        for path in self._candidates:
+            try:
+                slot = FileLock(path).acquire()
+            except WorkerAlreadyRunning:
+                continue  # Another process owns it. Retry on the next admission.
+            del self._candidates[path]
+            return slot
+        return None
+
+    def release(self, slot: FileLock) -> None:
+        try:
+            slot.release()
+        finally:
+            self._candidates[slot.path] = None
+
+
 class FileLock:
     """Hold an OS-managed byte/file lock until this process exits or releases it."""
 
