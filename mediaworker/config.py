@@ -86,6 +86,7 @@ class Config:
     download_api_prefix: str = "/api/worker/download"
     ai_contexts: int = 2
     download_concurrency: int = MAX_DOWNLOAD_CONCURRENCY
+    max_idle_poll_ms: int = 10_000
 
     @classmethod
     def from_env(cls, load_env: bool = True) -> "Config":
@@ -173,11 +174,19 @@ class Config:
             download_api_prefix=os.environ.get("WORKER_DOWNLOAD_API_PREFIX", "/api/worker/download").rstrip("/"),
             ai_contexts=min(MAX_CONCURRENCY, max(1, int(os.environ.get("AI_CONTEXTS", "2")))),
             download_concurrency=min(MAX_DOWNLOAD_CONCURRENCY, max(1, int(os.environ.get("DOWNLOAD_CONCURRENCY", "10")))),
+            max_idle_poll_ms=max(
+                max(100, int(os.environ.get("POLL_INTERVAL_MS", "2000"))),
+                int(os.environ.get("MAX_IDLE_POLL_MS", "10000")),
+            ),
         )
 
     @property
     def poll_interval_s(self) -> float:
         return self.poll_interval_ms / 1000.0
+
+    @property
+    def max_idle_poll_s(self) -> float:
+        return max(self.poll_interval_ms, self.max_idle_poll_ms) / 1000.0
 
     def require_api(self) -> None:
         """Fail fast if the fields needed to reach the API are missing."""

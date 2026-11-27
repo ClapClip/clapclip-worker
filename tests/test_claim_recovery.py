@@ -180,6 +180,29 @@ class ClaimRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner._claim_error_summary(error), "HTTPStatusError HTTP 503")
         self.assertEqual(runner._claim_error_summary(httpx.ReadTimeout("")), "ReadTimeout")
 
+    async def test_idle_poll_backoff_ramps_and_resets_on_job(self):
+        shutdown = asyncio.Event()
+        sentinel = object()
+        outcomes = [None, None, None, None, sentinel, None, None]
+        calls = 0
+
+        async def claim(*_):
+            nonlocal calls
+            result = outcomes[calls]
+            calls += 1
+            if calls == len(outcomes):
+                shutdown.set()
+            return result
+
+        client = SimpleNamespace(claim=AsyncMock(side_effect=claim))
+        registry = {"faceswap": SimpleNamespace(available_models=["hyperswap_256_b"])}
+        with (
+            patch.object(runner, "_process_job", new_callable=AsyncMock),
+            patch.object(runner, "_sleep_or_stop", new_callable=AsyncMock) as sleep,
+        ):
+            await runner._worker_loop(0, self.cfg, client, registry, shutdown)
+        self.assertEqual([call.args[1] for call in sleep.await_args_list], [2.0, 4.0, 8.0, 10.0, 2.0, 4.0])
+
 
 if __name__ == "__main__":
     unittest.main()

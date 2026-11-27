@@ -24,6 +24,15 @@ def _claim_retry_delay(poll_interval_s: float, failures: int) -> float:
     return base * random.uniform(0.8, 1.0)
 
 
+def _idle_poll_delay(poll_interval_s: float, max_idle_s: float, empty_polls: int) -> float:
+    """Back off empty polls smoothly (e.g. 2s -> 4s -> 8s -> 10s) to cut idle DB egress."""
+    floor = max(0.1, poll_interval_s)
+    cap = max(floor, max_idle_s)
+    if empty_polls <= 1:
+        return floor
+    return min(cap, floor * (2 ** min(empty_polls - 1, 6)))
+
+
 def _claim_error_summary(exc: Exception) -> str:
     # Exception messages may be empty (HTTPX timeouts) or contain credentials,
     # signed URLs or response bodies. The type/status are safe and actionable.
@@ -55,6 +64,7 @@ async def _worker_loop(
     log.info("worker %d online (capabilities=%s, faceModels=%s, faceswapMedia=%s)",
              idx, capabilities, claim_options.get("face_models", []), claim_options.get("faceswap_media", []))
     failures = 0
+    empty_polls = 0
     unavailable_since = 0.0
     endpoint = urlsplit(cfg.api_base_url).hostname or "unknown"
     while not shutdown.is_set():
@@ -84,6 +94,7 @@ async def _worker_loop(
                 if failures == 0:
                     unavailable_since = time.monotonic()
                 failures += 1
+                empty_polls = 0
                 delay = _claim_retry_delay(cfg.poll_interval_s, failures)
                 if admission is not None:
                     resources.defer_empty(admission.capability, delay)
@@ -100,6 +111,7 @@ async def _worker_loop(
                     )
                     failures = 0
                 if job is not None:
+                    empty_polls = 0
                     if admission is not None:
                         admission.claimed(job)
                     # Finish the attempt before releasing its host-wide slot.
@@ -111,8 +123,10 @@ async def _worker_loop(
                     except Exception:
                         log.exception("worker %d: unexpected job error; continuing", idx)
                     continue
+                empty_polls += 1
+                delay = _idle_poll_delay(cfg.poll_interval_s, cfg.max_idle_poll_s, empty_polls)
                 if admission is not None:
-                    resources.defer_empty(admission.capability, cfg.poll_interval_s)
+                    resources.defer_empty(admission.capability, delay)
         finally:
             # Cancellation, empty claims and errors all return ownership here.
             if admission is not None:
