@@ -8,7 +8,7 @@ numpy==2.5.3
 opencv-python==5.0.0.93
 onnxruntime-directml==1.22.0
 pycognito==2024.5.1
-yt-dlp[default]==2026.10.26
+yt-dlp[default]==2026.11.23
 certifi>=2026.10.19
 Brotli>=1.2.1; implementation_name == "cpython"
 onnx==1.22.0
