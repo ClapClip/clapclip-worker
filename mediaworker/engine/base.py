@@ -44,6 +44,8 @@ class JobContext:
     workdir: Path
     cancel: threading.Event = field(default_factory=threading.Event)
     progress: Callable[[str, int], None] = field(default=lambda _status, _percent: None)
+    # Set by the lease runner, never by local request parameters.
+    distributed: bool = False
 
 
 @dataclass

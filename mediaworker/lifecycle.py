@@ -84,6 +84,7 @@ async def _process_job(
             job_id=job.id,
             task_type=job.task_type,
             params=job.params,
+            distributed=True,
             inputs=inputs,
             workdir=workdir,
             cancel=cancel,

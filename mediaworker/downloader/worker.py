@@ -19,6 +19,7 @@ from .timings import record as record_timing
 from .safety import ServiceError, hostname
 from .policy import DOWNLOAD_POLICY_VERSION, DOWNLOAD_LIMITS
 from .fresh_metadata import encode_component, read_component
+from .browser_direct import attach_candidates, audio_only_source, private_sources, unique_sources
 from .mp4_copy import PROBE_ENTRIES, compatible as copy_compatible, probe_shape
 
 PROTOCOLS = {"http", "https", "m3u8_native", "http_dash_segments"}
@@ -89,9 +90,13 @@ def _format_candidates(info):
     return candidates
 
 
-def format_options(info, max_width=1280, max_height=720):
+def format_options(info, max_width=1280, max_height=720, *, distributed=False):
     candidates = _format_candidates(info)
     audios = sorted([item for item in candidates if item["_audio"]], key=lambda item: (not item["_video"], finite_number(item.get("abr")) or 0), reverse=True)
+    if distributed:
+        direct, audio_ids = private_sources(info)
+        # Confirmed standalone audio outranks an unknown or combined track.
+        audios.sort(key=lambda row: row["format_id"] not in audio_ids)
     options, seen = {}, set()
     def video_order(row):
         height = finite_number(row.get("height")) or 0
@@ -101,6 +106,10 @@ def format_options(info, max_width=1280, max_height=720):
         scale = min(1, max_width / width, max_height / height)
         # Prefer an already conforming source at the same output resolution,
         # then the smallest larger source instead of needlessly fetching 4K.
+        if distributed:
+            # Dedupe is by the displayed, even output height. Prefer progressive
+            # choices within that group before considering a separate track.
+            return (-(int(height * scale) // 2 * 2), row["format_id"] not in direct, scale < 1, width * height)
         return (-int(height * scale), scale < 1, width * height)
 
     for item in sorted(candidates, key=video_order):
@@ -149,6 +158,8 @@ def format_options(info, max_width=1280, max_height=720):
             "component_video": [False],
             "audio": True,
         }
+    if distributed:
+        attach_candidates(options, direct, audio_ids)
     return options
 
 
@@ -176,6 +187,12 @@ def resolve_format_option(info, option, max_width=1280, max_height=720):
             unavailable()
         selected.append(candidate)
     first = selected[0]
+    # Previously accepted tasks omit this field. For new audio-only jobs
+    # re-check the exact track before enabling network access to media.
+    if "audioOnlySource" in option:
+        if (option["audioOnlySource"] is not True or not audio or len(components) != 1
+                or not audio_only_source(unique_sources(info).get(components[0]))):
+            unavailable()
     if audio:
         if len(selected) != 1 or not first["_audio"]:
             unavailable()
@@ -192,8 +209,11 @@ def resolve_format_option(info, option, max_width=1280, max_height=720):
         scale = min(1, max_width / width, max_height / height)
         public = {**public, "width": max(2, int(width * scale) // 2 * 2),
                   "height": max(2, int(height * scale) // 2 * 2)}
-    return {"public": public, "components": list(components), "audio": audio,
-            "component_video": [part["_video"] for part in selected]}
+    resolved = {"public": public, "components": list(components), "audio": audio,
+                "component_video": [part["_video"] for part in selected]}
+    if option.get("audioOnlySource") is True:
+        resolved["audioOnlySource"] = True
+    return resolved
 
 
 def stop_process(process):
@@ -582,6 +602,8 @@ class ProcessRunner:
             duration = 0
         if not math.isfinite(duration) or duration <= 0:
             raise ServiceError("DURATION_LIMIT", "The output duration is invalid.", 422)
+        if option.get("audioOnlySource") and any(stream.get("codec_type") == "video" for stream in details.get("streams", [])):
+            raise ServiceError("NO_FORMATS", "The selected audio source unexpectedly includes video.", 422)
         if option["audio"] and not any(stream.get("codec_type") == "audio" for stream in details.get("streams", [])):
             raise ServiceError("NO_FORMATS", "This video has no downloadable audio track.", 422)
         if not option["audio"] and not any(stream.get("codec_type") == "video" for stream in details.get("streams", [])):

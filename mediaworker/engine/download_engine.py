@@ -57,7 +57,8 @@ class DownloadEngine(Engine):
                 duration = finite_number(info.get("duration"))
                 if duration is None or duration <= 0:
                     raise ServiceError("DURATION_LIMIT", "The source duration could not be determined.", 422)
-                options = format_options(info, job_config.max_width, job_config.max_height)
+                options = format_options(info, job_config.max_width, job_config.max_height,
+                                         distributed=ctx.distributed)
                 if not options:
                     raise ServiceError("NO_FORMATS", "No supported format is available.", 422)
                 data = {"id": ctx.job_id, "title": str(info.get("title") or "Video")[:200],
