@@ -5,7 +5,6 @@ import json
 import logging
 
 from .base import Engine, FailureReport, JobContext, RunResult
-from ..downloader.browser_split import attach_split_candidates
 from ..downloader.egress import EgressProxy
 from ..downloader.safety import ServiceError, validate_url
 from ..downloader.runtime import check_runtime
@@ -59,11 +58,9 @@ class DownloadEngine(Engine):
                 if duration is None or duration <= 0:
                     raise ServiceError("DURATION_LIMIT", "The source duration could not be determined.", 422)
                 options = format_options(info, job_config.max_width, job_config.max_height,
-                                         distributed=ctx.distributed)
+                                         distributed=ctx.distributed, platform=platform)
                 if not options:
                     raise ServiceError("NO_FORMATS", "No supported format is available.", 422)
-                if ctx.distributed:
-                    attach_split_candidates(info, options, platform, job_config.max_width, job_config.max_height)
                 data = {"id": ctx.job_id, "title": str(info.get("title") or "Video")[:200],
                         "platform": platform, "duration": duration,
                         "formats": [option["public"] for option in options.values()], "options": options}

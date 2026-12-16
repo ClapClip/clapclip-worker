@@ -270,7 +270,9 @@ class BrowserDirectTests(unittest.TestCase):
                  patch("mediaworker.engine.download_engine.ProcessRunner") as runner, \
                  patch("mediaworker.downloader.browser_direct.time.time", return_value=NOW), \
                  self.assertLogs("mediaworker.engine.download_engine", level="INFO") as logs:
-                runner.return_value.inspect.return_value = metadata()
+                source = metadata()
+                source["formats"][0]["url"] = "https://fixture.googlevideo.com/clip.mp4"
+                runner.return_value.inspect.return_value = source
                 engine = DownloadEngine(None)
                 result = engine.run(context)
             data = json.loads(result.output_path.read_text())
@@ -278,7 +280,7 @@ class BrowserDirectTests(unittest.TestCase):
             self.assertEqual(set(option["browserDirect"]), {"url", "expiresAt", "ext"})
             self.assertEqual(data["duration"], 597)
             self.assertTrue(all("browserDirect" not in row for row in data["formats"]))
-            self.assertNotIn("media.example.invalid", "\n".join(logs.output))
+            self.assertNotIn("googlevideo.com", "\n".join(logs.output))
             runner.return_value.inspect.assert_called_once()
             runner.return_value.download.assert_not_called()
             proxy.return_value.close.assert_called_once()

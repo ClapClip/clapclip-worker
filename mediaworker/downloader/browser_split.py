@@ -5,7 +5,7 @@ conditions, not proof of ownership. No source requests, resolution, or merging
 are performed here. Main must independently check the URLs and authorize use.
 """
 import re
-import time
+from datetime import datetime, timezone
 from unicodedata import normalize
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -33,6 +33,10 @@ _MUSIC_TEXT = re.compile(
     re.I)
 _CREDENTIALS = ("authorization", "proxy-authorization", "cookie", "username", "password", "http_auth",
                 "auth", "credentials", "token", "access_token", "sessionid", "cookies", "referer", "origin")
+# Main rejects additional credential-bearing parameters on track pairs.
+_TRACK_PARAMS = {"range", "sq", "manifest", "playlist", "sabr", "pot", "api_key", "credential",
+                 "x-api-key", "x-auth-token", "set-cookie", "referrer", "http_headers", "headers",
+                 "x-amz-credential", "x-amz-security-token", "x-goog-credential", "x-goog-security-token"}
 _AUDIO = re.compile(r"aac(?:-lc)?|mp4a\.40\.(?:2|5|29)", re.I | re.ASCII)
 _VIDEO = re.compile(r"h\.?264|avc1(?:\.[0-9a-f]{6})?", re.I | re.ASCII)
 
@@ -93,12 +97,12 @@ def _source(info, row, now):
     if not path.startswith("/") or re.search(r"(?:^|/)manifest(?:/|$)|[\s\\\x00-\x1f\x7f]", path, re.I):
         return None
     identity = None
-    for key, value in query:
-        key = key.casefold()
-        if key in _CREDENTIALS or key in ("range", "sq", "manifest", "playlist", "sabr", "pot"):
+    for raw_key, value in query:
+        key = raw_key.casefold()
+        if key in _CREDENTIALS or key in _TRACK_PARAMS:
             return None
         if key == "id":
-            if identity is not None or not value:
+            if raw_key != "id" or identity is not None or not value:
                 return None
             identity = value
         if key == "mime" and value != ("audio/mp4" if row["vcodec"] == "none" else "video/mp4"):
@@ -115,46 +119,57 @@ def _video(row, width, height):
             and 2 <= w <= min(1280, width) and 2 <= h <= min(720, height))
 
 
-def attach_split_candidates(info, options, platform, max_width, max_height, *, now=None):
-    """Fill only existing non-deliverable MP4 menu slots, keeping public IDs stable."""
-    if platform != "YouTube" or not _eligible(info):
-        return
-    moment = int(time.time()) if now is None else now
-    slots, single = {}, set()
-    for option in options.values():
-        public = option["public"]
-        if not option["audio"] and option.get("browserDirect"):
-            single.add(public["height"])
-        elif not option["audio"] and public["ext"] == "mp4":
-            slots[public["height"]] = option
-    slots = {h: slot for h, slot in slots.items() if h not in single}
-    if not slots:
-        return
+def _usable_single(hint, cutoff):
+    # A progressive hint rejected by Main cannot take the MP4 slot.
+    url = urlsplit(hint["url"])
+    return (hint["expiresAt"] > cutoff and url.path.startswith("/")
+            and (url.hostname == "googlevideo.com" or url.hostname.endswith(".googlevideo.com"))
+            and not any(key.casefold() in {"proxy-authorization", "referer", "cookies"}
+                        for key, _ in parse_qsl(url.query, keep_blank_values=True)))
+
+
+def youtube_candidates(info, direct, max_width, max_height, now):
+    """Select from all tracks before the eight-item website menu is built."""
+    # Leave time to get an owner-bound permit (Main requires >1 second).
+    cutoff = datetime.fromtimestamp(now + 5, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    direct = {fid: hint for fid, hint in direct.items() if _usable_single(hint, cutoff)}
+    if not _eligible(info):
+        return direct, {}
 
     audio, videos = {}, []
     for fid, row in unique_sources(info).items():
-        pure = (row.get("ext") == "m4a" and audio_only_source(row) and _AUDIO.fullmatch(row["acodec"]))
-        if not pure and not (_video(row, max_width, max_height) and row["height"] in slots):
+        pure = row.get("ext") == "m4a" and audio_only_source(row) and _AUDIO.fullmatch(row["acodec"])
+        if not pure and not _video(row, max_width, max_height):
             continue
-        source = _source(info, row, moment)
+        source = _source(info, row, now)
         if not source:
             continue
         (url, expiry), identity = source
+        if expiry <= cutoff:
+            continue
+        end = int(datetime.fromisoformat(expiry).timestamp())
         if pure:
-            audio.setdefault(identity, (fid, url, expiry))
+            abr = row.get("abr")
+            rate = abr if type(abr) in (int, float) and 0 < abr <= 10000 else 0
+            # At most one candidate per expiry second and identity. This bounds
+            # comparison work even for an extractor with many identical tracks.
+            group = audio.setdefault(identity, {})
+            pick = (-rate, fid, url)
+            if end not in group or pick < group[end]:
+                group[end] = pick
         else:
-            videos.append((row, url, expiry, identity))
+            videos.append((fid, url, end, identity))
 
-    for row, url, expiry, identity in videos:
-        slot = slots.get(row["height"])
-        if not slot or identity not in audio:
-            continue
-        aid, audio_url, audio_expiry = audio[identity]
-        if url == audio_url or aid == row["format_id"]:
-            continue
-        slot.update(audio=False, splitLicense="cc-by", components=[row["format_id"], aid],
-                    component_video=[True, False],
-                    browserDirect={"url": url, "audioUrl": audio_url, "expiresAt": min(expiry, audio_expiry),
-                                   "ext": "mp4"})
-        slot["public"].update(width=row["width"], label=f"{row['height']}p · MP4")
-        del slots[row["height"]]
+    pairs = {}
+    for vid, url, end, identity in videos:
+        # A later audio expiry is useful only until the video itself expires.
+        choices = ((-min(end, stop), rate_key, aid, audio_url)
+                   for stop, (rate_key, aid, audio_url) in audio.get(identity, {}).items()
+                   if url != audio_url and vid != aid)
+        best = min(choices, default=None)
+        if best is not None:
+            expiry_key, rate_key, aid, audio_url = best
+            expiry = datetime.fromtimestamp(-expiry_key, timezone.utc).isoformat().replace("+00:00", "Z")
+            hint = {"url": url, "audioUrl": audio_url, "expiresAt": expiry, "ext": "mp4"}
+            pairs[vid] = (expiry_key, rate_key, aid, hint)
+    return direct, pairs

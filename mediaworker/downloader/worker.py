@@ -1,6 +1,7 @@
 """Shared download processing for local jobs and the private outbound node."""
 from dataclasses import dataclass, field
 from contextlib import nullcontext
+from datetime import datetime
 import json
 import logging
 import math
@@ -20,6 +21,7 @@ from .safety import ServiceError, hostname
 from .policy import DOWNLOAD_POLICY_VERSION, DOWNLOAD_LIMITS
 from .fresh_metadata import encode_component, read_component
 from .browser_direct import attach_candidates, audio_only_source, private_sources, unique_sources
+from .browser_split import youtube_candidates
 from .mp4_copy import PROBE_ENTRIES, compatible as copy_compatible, probe_shape
 
 PROTOCOLS = {"http", "https", "m3u8_native", "http_dash_segments"}
@@ -90,11 +92,16 @@ def _format_candidates(info):
     return candidates
 
 
-def format_options(info, max_width=1280, max_height=720, *, distributed=False):
+def format_options(info, max_width=1280, max_height=720, *, distributed=False, platform=None):
     candidates = _format_candidates(info)
     audios = sorted([item for item in candidates if item["_audio"]], key=lambda item: (not item["_video"], finite_number(item.get("abr")) or 0), reverse=True)
+    pairs = {}
+    youtube = distributed and platform == "YouTube"
     if distributed:
-        direct, audio_ids = private_sources(info)
+        now = int(time.time())
+        direct, audio_ids = private_sources(info, now=now)
+        if youtube:
+            direct, pairs = youtube_candidates(info, direct, max_width, max_height, now)
         # Confirmed standalone audio outranks an unknown or combined track.
         audios.sort(key=lambda row: row["format_id"] not in audio_ids)
     options, seen = {}, set()
@@ -102,10 +109,22 @@ def format_options(info, max_width=1280, max_height=720, *, distributed=False):
         height = finite_number(row.get("height")) or 0
         width = finite_number(row.get("width")) or 0
         if min(width, height) <= 0:
-            return (-height, False, 0)
+            return (3,) if youtube else (-height, False, 0)
         scale = min(1, max_width / width, max_height / height)
         # Prefer an already conforming source at the same output resolution,
         # then the smallest larger source instead of needlessly fetching 4K.
+        if youtube:
+            # Only a deliverable MP4 can win an MP4 quality slot. Keep WebM
+            # independent and rank transfer candidates before legacy-only rows.
+            fid = row["format_id"]
+            single = direct.get(fid)
+            pair = pairs.get(fid)
+            group = (0 if row["ext"] == "mp4" else 1) if single or pair else 2
+            displayed = int(height * scale) // 2 * 2
+            expiry, bitrate = pair[:2] if pair else (0, 0)
+            if single:
+                expiry = -datetime.fromisoformat(single["expiresAt"]).timestamp()
+            return group, -displayed, not single, expiry, bitrate, scale < 1, width * height, str(fid)
         if distributed:
             # Dedupe is by the displayed, even output height. Prefer progressive
             # choices within that group before considering a separate track.
@@ -160,6 +179,14 @@ def format_options(info, max_width=1280, max_height=720, *, distributed=False):
         }
     if distributed:
         attach_candidates(options, direct, audio_ids)
+        for option in options.values():
+            if option["audio"]:
+                continue
+            vid = option["components"][0]
+            if vid in pairs:
+                _, _, aid, hint = pairs[vid]
+                option.update(splitLicense="cc-by", components=[vid, aid],
+                              component_video=[True, False], browserDirect=hint)
     return options
 
 
