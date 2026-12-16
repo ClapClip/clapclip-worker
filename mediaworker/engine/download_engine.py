@@ -5,6 +5,7 @@ import json
 import logging
 
 from .base import Engine, FailureReport, JobContext, RunResult
+from ..downloader.browser_split import attach_split_candidates
 from ..downloader.egress import EgressProxy
 from ..downloader.safety import ServiceError, validate_url
 from ..downloader.runtime import check_runtime
@@ -61,6 +62,8 @@ class DownloadEngine(Engine):
                                          distributed=ctx.distributed)
                 if not options:
                     raise ServiceError("NO_FORMATS", "No supported format is available.", 422)
+                if ctx.distributed:
+                    attach_split_candidates(info, options, platform, job_config.max_width, job_config.max_height)
                 data = {"id": ctx.job_id, "title": str(info.get("title") or "Video")[:200],
                         "platform": platform, "duration": duration,
                         "formats": [option["public"] for option in options.values()], "options": options}
@@ -72,6 +75,9 @@ class DownloadEngine(Engine):
             option = ctx.params.get("option")
             if not isinstance(option, dict):
                 raise ValueError("invalid format option")
+            hint = option.get("browserDirect")
+            if "splitLicense" in option or (isinstance(hint, dict) and "audioUrl" in hint):
+                raise ServiceError("NO_FORMATS", "This selection is browser-only.", 422)
             output = runner.download({"cancel": ctx.cancel}, {"url": url}, option, ctx.workdir, ctx.progress)
             content_type = {".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg"}[output.suffix]
             width, height, duration = runner.output_details
